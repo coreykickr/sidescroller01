@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>Capybara Airways</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      background: #0a0a0a;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      overflow: hidden;
+    }
+    canvas {
+      image-rendering: pixelated;
+      image-rendering: crisp-edges;
+    }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const W = 320, H = 180, SCALE = 3;
+const GRAVITY   = 620;
+const JUMP_VEL  = -225;
+const CLOUD_SPD = 85;
+const SPAWN_INT = 1.6;
+const BIRD_W = 14, BIRD_H = 10;
+const GROUND_H  = 20;
+const AUTO_DELAY = 4;
+const INVINCIBLE = 0.5;
+
+// Visual size (vw × vh) and inner hitbox (hbw × hbh), centered within the visual
+const SIZES = [
+  { vw: 22, vh: 12, hbw: 12, hbh:  6 },   // small
+  { vw: 36, vh: 18, hbw: 22, hbh: 10 },   // medium
+  { vw: 50, vh: 24, hbw: 32, hbh: 14 },   // large
+];
+
+const C = {
+  sky:      '#1a1c2c', horizon:   '#29366f', bgCloud: '#252844',
+  ground:   '#38b764', groundD:   '#257a3e',
+  white:    '#f4f4f4', red:       '#b13e53', auto: '#29adff',
+  cloud:    '#c8d8ee', cloudHi:   '#eaf2fc', cloudSh: '#7890b8',
+  paper:    '#dde8f0', paperFold: '#9aaec4', paperTip: '#7890a8',
+  capyBody: '#8b6343', capyBelly: '#b88a5c', capySnout: '#c49a6c', capyNose: '#3d1a02',
+};
+
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+canvas.width = W; canvas.height = H;
+canvas.style.width  = W * SCALE + 'px';
+canvas.style.height = H * SCALE + 'px';
+
+let bird, obs, score, hits, spawnTimer, lastTime, lastInput, autoMode, stars, bgClouds;
+
+function randSize() { return SIZES[Math.floor(Math.random() * SIZES.length)]; }
+
+function makeBgCloud(anyX) {
+  return {
+    x:   anyX ? Math.random() * W : W + 5,
+    y:   10 + Math.random() * (H - GROUND_H - 55),
+    w:   18 + Math.floor(Math.random() * 24),
+    spd: 6  + Math.random() * 10,
+  };
+}
+
+function init() {
+  bird      = { x: 60, y: H / 2, vy: 0, invincible: 0, flash: 0 };
+  obs       = [];
+  score = 0; hits = 0;
+  spawnTimer = SPAWN_INT * 0.4;
+  lastInput  = performance.now() / 1000;
+  autoMode   = false; lastTime = null;
+  stars    = Array.from({ length: 28 }, () => ({
+    x: Math.random() * W, y: Math.random() * (H - GROUND_H - 28), sz: Math.random() < 0.25 ? 2 : 1,
+  }));
+  bgClouds = Array.from({ length: 5 }, () => makeBgCloud(true));
+}
+
+// ---- Input ----
+function flap() { bird.vy = JUMP_VEL; lastInput = performance.now() / 1000; autoMode = false; }
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'ArrowUp') { e.preventDefault(); flap(); }
+});
+canvas.addEventListener('click',      () => flap());
+canvas.addEventListener('touchstart', e => { e.preventDefault(); flap(); }, { passive: false });
+
+// ---- Autopilot: find the largest clear gap among nearby clouds ----
+function autopilot() {
+  const PAD    = 15;
+  const MIN_CLEARANCE = BIRD_H + 4;
+  const nearby = obs
+    .filter(o => o.x + o.def.vw > bird.x && o.x < bird.x + 72)
+    .sort((a, b) => a.cy - b.cy);
+
+  let targetY = H / 2;
+
+  if (nearby.length > 0) {
+    // Build all clear bands: above first cloud, between each pair, below last cloud
+    const gaps = [];
+    gaps.push({ top: PAD, bot: nearby[0].cy - nearby[0].def.hbh / 2 - 4 });
+    for (let i = 0; i < nearby.length - 1; i++) {
+      gaps.push({
+        top: nearby[i].cy     + nearby[i].def.hbh / 2     + 4,
+        bot: nearby[i + 1].cy - nearby[i + 1].def.hbh / 2 - 4,
+      });
+    }
+    const last = nearby[nearby.length - 1];
+    gaps.push({ top: last.cy + last.def.hbh / 2 + 4, bot: H - GROUND_H - PAD });
+
+    // From valid gaps, pick the one whose centre is closest to the bird
+    const valid = gaps.filter(g => g.bot - g.top >= MIN_CLEARANCE);
+    if (valid.length > 0) {
+      const best = valid.reduce((a, b) => {
+        const ac = (a.top + a.bot) / 2, bc = (b.top + b.bot) / 2;
+        return Math.abs(ac - bird.y) < Math.abs(bc - bird.y) ? a : b;
+      });
+      targetY = (best.top + best.bot) / 2;
+    }
+  }
+
+  const ahead = Math.max(bird.vy, 0) * 0.28;
+  if (bird.y + ahead > targetY + 5) bird.vy = JUMP_VEL;
+}
+
+// ---- Spawn: single cloud or a vertically-paired set ----
+function spawnWave() {
+  const x = W + 2, MARGIN = 12, GAP = 52;
+
+  if (Math.random() < 0.35) {
+    // Solo cloud at a random height
+    const def    = randSize();
+    const margin = def.vh / 2 + MARGIN;
+    obs.push({ x, cy: margin + Math.random() * (H - GROUND_H - margin * 2), def, scored: false });
+  } else {
+    // Two clouds with a guaranteed navigable gap between them
+    const defA = randSize(), defB = randSize();
+    // cyA range so that both clouds fit inside the screen with the gap
+    const cyA_min = MARGIN + defA.vh / 2;
+    const cyA_max = H - GROUND_H - MARGIN - defA.vh / 2 - GAP - defB.vh;
+    if (cyA_max > cyA_min) {
+      const cyA = cyA_min + Math.random() * (cyA_max - cyA_min);
+      const cyB = cyA + defA.vh / 2 + GAP + defB.vh / 2;
+      obs.push({ x, cy: cyA, def: defA, scored: false });
+      obs.push({ x, cy: cyB, def: defB, scored: false });
+    } else {
+      // Fallback if sizes combined are too large for a pair
+      const def    = randSize();
+      const margin = def.vh / 2 + MARGIN;
+      obs.push({ x, cy: margin + Math.random() * (H - GROUND_H - margin * 2), def, scored: false });
+    }
+  }
+}
+
+// ---- Collision (bird inner rect vs cloud inner hitbox) ----
+function hitsObs(o) {
+  const bx = bird.x - BIRD_W / 2 + 2, by = bird.y - BIRD_H / 2 + 1;
+  const bw = BIRD_W - 4,              bh = BIRD_H - 2;
+  const cx = o.x + o.def.vw / 2;
+  const rx = cx - o.def.hbw / 2,     ry = o.cy - o.def.hbh / 2;
+  return bx < rx + o.def.hbw && bx + bw > rx && by < ry + o.def.hbh && by + bh > ry;
+}
+
+// ---- Update ----
+function update(dt, now) {
+  if (now - lastInput > AUTO_DELAY) autoMode = true;
+  if (autoMode) autopilot();
+
+  bird.vy += GRAVITY * dt;
+  bird.y  += bird.vy * dt;
+
+  const floorY = H - GROUND_H - BIRD_H / 2;
+  if (bird.y >= floorY) { bird.y = floorY; bird.vy = JUMP_VEL * 0.55; }
+  if (bird.y < BIRD_H / 2) { bird.y = BIRD_H / 2; bird.vy = 0; }
+
+  if (bird.invincible > 0) bird.invincible -= dt;
+  bird.flash = (bird.flash + dt * 14) % 1;
+
+  spawnTimer -= dt;
+  if (spawnTimer <= 0) { spawnWave(); spawnTimer = SPAWN_INT; }
+
+  for (let i = obs.length - 1; i >= 0; i--) {
+    const o = obs[i];
+    o.x -= CLOUD_SPD * dt;
+    if (!o.scored && o.x + o.def.vw < bird.x) { o.scored = true; score++; }
+    if (bird.invincible <= 0 && hitsObs(o)) { hits++; bird.invincible = INVINCIBLE; }
+    if (o.x + o.def.vw < -4) obs.splice(i, 1);
+  }
+
+  bgClouds.forEach(c => {
+    c.x -= c.spd * dt;
+    if (c.x + c.w < 0) Object.assign(c, makeBgCloud(false));
+  });
+}
+
+// ---- Draw helpers ----
+function px(x, y, w, h, col) {
+  ctx.fillStyle = col;
+  ctx.fillRect(Math.round(x), Math.round(y), w, h);
+}
+function label(str, x, y, col, size = 7) {
+  ctx.fillStyle = col; ctx.font = `${size}px monospace`; ctx.textAlign = 'left';
+  ctx.fillText(str, x, y);
+}
+
+// ---- Background ----
+function drawBackground() {
+  px(0, 0, W, H - GROUND_H - 10, C.sky);
+  px(0, H - GROUND_H - 10, W, 10, C.horizon);
+  stars.forEach(s => px(s.x, s.y, s.sz, s.sz, C.white));
+  // Slow decorative drift clouds
+  bgClouds.forEach(c => {
+    px(c.x,     c.y + 4, c.w,      4, C.bgCloud);
+    px(c.x + 2, c.y + 1, c.w - 4,  5, C.bgCloud);
+    px(c.x + 5, c.y,     c.w - 10, 3, C.bgCloud);
+  });
+  px(0, H - GROUND_H, W, GROUND_H, C.ground);
+  px(0, H - GROUND_H, W, 3,        C.groundD);
+  for (let x = 0; x < W; x += 16) px(x, H - GROUND_H + 7, 8, 2, C.groundD);
+}
+
+// ---- Cloud puff (cx/cy = visual centre) ----
+// Flat-ish bottom, three bumpy puffs on top — classic cumulus silhouette
+function drawCloudPuff(cx, cy, def) {
+  const { vw, vh } = def;
+  const hw = Math.floor(vw / 2), hh = Math.floor(vh / 2);
+  const bw = Math.floor(vw * 0.38);   // width of each top bump
+
+  // Base body
+  px(cx - hw + 3, cy - hh + 2, vw - 6, vh - 4, C.cloud);   // core oval
+  px(cx - hw,     cy - hh + 4, vw,     vh - 8,  C.cloud);   // wide middle belt
+  // Three top puffs (left, centre-high, right)
+  px(cx - hw + 2,              cy - hh,     bw,     hh + 1, C.cloud);
+  px(cx - Math.floor(bw / 2),  cy - hh - 2, bw + 2, hh + 3, C.cloud);  // centre, tallest
+  px(cx + hw - bw - 2,         cy - hh,     bw,     hh,     C.cloud);
+  // Bottom rounding
+  px(cx - hw + 4, cy + hh - 3, vw - 8, 3, C.cloud);
+
+  // Highlights on left and centre puffs
+  const hw2 = Math.max(2, Math.floor(bw * 0.45));
+  px(cx - hw + 3, cy - hh + 1, hw2, 2, C.cloudHi);
+  px(cx,          cy - hh - 1, hw2, 2, C.cloudHi);
+  // Underside shadow strip
+  px(cx - hw + 5, cy + Math.floor(hh * 0.35), vw - 10, 2, C.cloudSh);
+}
+
+function drawObstacles() {
+  obs.forEach(o => drawCloudPuff(
+    Math.round(o.x + o.def.vw / 2),
+    Math.round(o.cy),
+    o.def
+  ));
+}
+
+// ---- Capybara on paper airplane ----
+function drawCapybaraPlane() {
+  if (bird.invincible > 0 && bird.flash > 0.5) return;
+  ctx.save();
+  ctx.translate(Math.round(bird.x), Math.round(bird.y));
+  ctx.rotate(Math.max(-0.28, Math.min(0.28, bird.vy / 950)));
+
+  // Paper airplane — nose points right (+x), fuselage at y: 0–3
+  px(-8,  0, 16, 3, C.paper);       // fuselage
+  px( 6,  0,  4, 2, C.paper);       // nose extension
+  px( 8,  1,  2, 1, C.paperTip);    // nose tip
+  px(-8, -4,  6, 4, C.paper);       // upper swept wing
+  px(-4, -5,  4, 2, C.paper);       // wing tip
+  px(-7,  3,  9, 2, C.paperFold);   // lower fold
+  px(-5,  1, 10, 1, C.paperFold);   // centre crease
+  px(-7, -3,  3, 1, C.white);       // wing highlight
+
+  // Capybara body — y: −13 to −1 (sits on top of airplane)
+  px(-6, -12, 10, 8, C.capyBody);   // main block
+  px(-5, -13,  8, 1, C.capyBody);   // top rounding
+  px(-7, -11,  1, 6, C.capyBody);   // left side
+  px( 4, -11,  1, 5, C.capyBody);   // right side
+  px(-4,  -9,  5, 4, C.capyBelly);  // belly
+  // Snout (capybaras are famous for it — extends right)
+  px( 3, -11,  5, 7, C.capySnout);
+  px( 6, -10,  3, 5, C.capySnout);
+  px( 7,  -9,  2, 2, C.capyNose);   // nose pad
+  // Eye + highlight
+  px( 1, -11,  2, 2, C.capyNose);
+  px( 2, -11,  1, 1, C.white);
+  // Ears
+  px(-5, -14,  3, 2, C.capyBody);
+  px(-1, -14,  3, 2, C.capyBody);
+  px(-4, -13,  1, 1, C.capyBelly);  // ear inner
+  px( 0, -13,  1, 1, C.capyBelly);
+
+  ctx.restore();
+}
+
+// ---- HUD ----
+function drawHUD() {
+  label(`SCORE  ${String(score).padStart(4, '0')}`, 6, 12, C.white);
+  label(`HITS   ${String(hits).padStart(4, '0')}`,  6, 21, hits > 0 ? C.red : C.white);
+  if (autoMode) {
+    ctx.fillStyle = C.auto; ctx.font = '7px monospace'; ctx.textAlign = 'right';
+    ctx.fillText('AUTO-PILOT', W - 5, 12);
+  }
+}
+
+// ---- Loop ----
+function loop(ts) {
+  const now = ts / 1000;
+  const dt  = lastTime === null ? 0 : Math.min(now - lastTime, 0.05);
+  lastTime  = now;
+  update(dt, now);
+  ctx.clearRect(0, 0, W, H);
+  drawBackground();
+  drawObstacles();
+  drawCapybaraPlane();
+  drawHUD();
+  requestAnimationFrame(loop);
+}
+
+init();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
